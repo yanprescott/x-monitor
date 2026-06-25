@@ -1,0 +1,16 @@
+{
+  "usernames": [
+    "cz_binance",
+    "elonmusk",
+    "ShamsCharania",
+    "saylor",
+    "account5",
+    "account6"
+  ],
+  "poll_intervals": {
+    "shamscharania": 60,
+    "saylor": 60,
+    "_default": 120
+  },
+  "_comment": "敏感信息（discord_webhook, x_auth_cookie 等）存放在 .env 文件中，详见 .env.example"
+}

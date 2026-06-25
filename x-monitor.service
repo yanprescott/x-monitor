@@ -1,0 +1,26 @@
+[Unit]
+Description=X (Twitter) to Discord Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/x-monitor
+EnvironmentFile=/home/ubuntu/x-monitor/.env
+ExecStart=/home/ubuntu/x-monitor/venv/bin/python x_monitor.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/home/ubuntu/x-monitor/monitor.log
+StandardError=append:/home/ubuntu/x-monitor/monitor.log
+
+# 安全加固（可选）
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/x-monitor
+ReadOnlyPaths=/
+
+[Install]
+WantedBy=multi-user.target

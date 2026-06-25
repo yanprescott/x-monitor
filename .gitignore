@@ -1,0 +1,18 @@
+# 敏感信息
+.env
+
+# 运行时状态 & 日志
+state.json
+monitor.log
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
