@@ -53,6 +53,17 @@ def _shutdown(signum: int, frame: Any) -> None:
 signal.signal(signal.SIGINT, _shutdown)
 signal.signal(signal.SIGTERM, _shutdown)
 
+
+def _sleep(seconds: float) -> bool:
+    """可被 SIGTERM 立刻打断的 sleep（按 0.5s 切片检查退出标志）。"""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while _running:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(0.5, remaining))
+    return False
+
 # ── 配置 ──────────────────────────────────────────────────────────────────
 
 
@@ -191,9 +202,28 @@ class RateLimitTracker:
             if wait > 0:
                 log.info("⏳ 主动限速 (已 %d/%d 次)，等待 %.1fs...",
                          len(self._timestamps), self.max_requests, wait)
-                time.sleep(wait)
+                _sleep(wait)
                 return self.wait_if_needed()
         self._timestamps.append(time.monotonic())
+
+
+class XRateLimitError(Exception):
+    """X API 限速异常 — 调用方应跳过该用户，等待冷却。"""
+    def __init__(self, wait_seconds: float, user_name: str = ""):
+        super().__init__(f"X 429 rate limit, wait {wait_seconds:.0f}s")
+        self.wait_seconds = wait_seconds
+        self.user_name = user_name
+
+
+class XAuthError(Exception):
+    """X 认证失效（401/403）— 不退出进程，按 wait_seconds 退避后重试。
+
+    历史上这里直接 sys.exit(1)，配合 Restart=always 会变成每 10 秒
+    重启并重发请求的风暴，反而延长封禁。
+    """
+    def __init__(self, wait_seconds: float = 900):
+        super().__init__(f"X auth failed, backoff {wait_seconds:.0f}s")
+        self.wait_seconds = wait_seconds
 
 
 # ── X 客户端 ─────────────────────────────────────────────────────────────
@@ -227,6 +257,8 @@ class XClient:
         )
         self.guest_token: str = ""
         self._auth_cookie = auth_cookie
+        # 最近一次 get_tweets() 的统计，供主循环判定时间线是否可见
+        self.last_stats: dict[str, int] = {"entries": 0, "tweets": 0}
 
         if self._use_cookie:
             self._setup_cookie()
@@ -252,8 +284,8 @@ class XClient:
             self.guest_token = resp.json()["guest_token"]
             log.info("✅ 访客令牌已激活: %s...", self.guest_token[:16])
         except Exception as e:
-            log.fatal("❌ 访客令牌激活失败: %s", e)
-            sys.exit(1)
+            log.error("❌ 访客令牌激活失败: %s", e)
+            raise XAuthError(300) from e
 
     def _auth_headers(self) -> dict[str, str]:
         if self._use_cookie:
@@ -274,18 +306,19 @@ class XClient:
 
         if resp.status_code in (401, 403):
             if self._use_cookie:
-                log.fatal("❌ auth_token 失效 (HTTP %d)", resp.status_code)
-                sys.exit(1)
+                # 不退出：交给主循环退避重试，避免 systemd 10s 重启风暴
+                raise XAuthError(1800)
             log.warning("⚠️  访客令牌失效 (HTTP %d)，重新激活...", resp.status_code)
             self._activate_guest()
             resp = self.client.get(url, headers=self._auth_headers(), params=params)
+            if resp.status_code in (401, 403):
+                raise XAuthError(300)
 
         if resp.status_code == 429:
             wait = int(resp.headers.get("x-rate-limit-reset", 900))
             wait = max(30, wait - int(time.time())) + random.randint(0, 10)
-            log.warning("⚠️  X 限速 (429)，等待 %d 秒...", wait)
-            time.sleep(wait)
-            resp = self.client.get(url, headers=self._auth_headers(), params=params)
+            log.warning("⚠️  X 限速 (429)，跳过并等待 %d 秒...", wait)
+            raise XRateLimitError(wait)
 
         resp.raise_for_status()
         return resp.json()
@@ -309,9 +342,11 @@ class XClient:
                     "avatar": legacy.get("profile_image_url_https", "").replace("_normal.", "_200x200."),
                 }
                 log.info("  解析 @%s → id=%s", clean, result[clean]["id"])
+            except XAuthError:
+                raise
             except Exception as e:
                 log.error("❌ 解析 @%s 失败: %s", clean, e)
-            time.sleep(0.5)
+            _sleep(0.5)
         return result
 
     def get_tweets(self, user_id: str, count: int = 10) -> list[dict[str, Any]]:
@@ -343,8 +378,15 @@ class XClient:
             tr = ic.get("tweet_results", {}).get("result", {})
             if not tr:
                 continue
-            if "tweet" in tr:
-                tr = tr["tweet"].get("result", {})
+            # 兼容两种结构：{"tweet": {"result": {...}}} 与 {"tweet": {...}}
+            # （TweetWithVisibilityResults 里 tweet 节点可能没有 result 这一层）
+            depth = 0
+            while isinstance(tr, dict) and "tweet" in tr and "rest_id" not in tr and depth < 3:
+                inner = tr.get("tweet") or {}
+                tr = inner.get("result", inner) if isinstance(inner, dict) else {}
+                depth += 1
+            if not isinstance(tr, dict) or not tr.get("rest_id"):
+                continue
 
             rid = tr.get("rest_id", "")
             if not rid or rid in seen:
@@ -359,7 +401,10 @@ class XClient:
                 if ntr:
                     text = ntr
             if not text:
-                continue
+                has_media = bool(legacy.get("entities", {}).get("media"))
+                if not has_media:
+                    continue
+                text = "（图片/视频推文）"
 
             img = None
             for m in legacy.get("entities", {}).get("media", []):
@@ -383,6 +428,9 @@ class XClient:
             })
 
         tweets.sort(key=lambda t: int(t["id"]), reverse=True)
+        self.last_stats = {"entries": len(entries), "tweets": len(tweets)}
+        if not entries:
+            log.warning("🚨 时间线条目为 0（X 未返回任何 timeline entries）")
         return tweets
 
 
@@ -424,7 +472,7 @@ class DiscordNotifier:
             elif resp.status_code == 429:
                 retry = resp.json().get("retry_after", 3)
                 log.warning("⚠️  Discord 限速，等待 %.1fs", retry)
-                time.sleep(retry)
+                _sleep(retry)
                 resp = self.client.post(self.webhook_url, json={"content": content, "embeds": [embed]})
                 if resp.status_code in (200, 204):
                     log.info("✅ 重试成功 @%s", username)
@@ -433,6 +481,22 @@ class DiscordNotifier:
             return False
         except httpx.RequestError as e:
             log.error("❌ Discord 网络错误: %s", e)
+            return False
+
+    def send_alert(self, text: str) -> bool:
+        """给运维用的系统告警（监控本身失效时用），一次只发一条。"""
+        try:
+            resp = self.client.post(
+                self.webhook_url,
+                json={"content": f"🚨 **X Monitor 告警**\n{text}"},
+            )
+            if resp.status_code in (200, 204):
+                log.warning("🚨 已发送告警: %s", text[:100])
+                return True
+            log.error("❌ 告警发送失败 HTTP %d: %s", resp.status_code, resp.text[:120])
+            return False
+        except httpx.RequestError as e:
+            log.error("❌ 告警网络错误: %s", e)
             return False
 
 
@@ -471,10 +535,23 @@ def main() -> None:
     log.info("初始化 X 客户端...")
     x = XClient(auth_cookie=auth_cookie)
 
-    users = x.resolve_usernames(usernames)
+    # 认证失败不退出进程（Restart=always 会每 10s 拉起重发请求），改为指数退避重试
+    backoff = 900
+    users: dict[str, dict[str, Any]] = {}
+    while _running:
+        try:
+            users = x.resolve_usernames(usernames)
+        except XAuthError as e:
+            users = {}
+            backoff = max(900.0, e.wait_seconds)
+        if users:
+            break
+        log.error("❌ 账号解析失败（认证或网络），%d 秒后重试", backoff)
+        _sleep(backoff)
+        backoff = min(3600, backoff * 2)
     if not users:
-        log.fatal("没有成功解析任何账号，退出")
-        sys.exit(1)
+        log.info("Monitor 已退出。")
+        return
 
     # state.json 仅用于记录已推送的推文 ID，防止重复
     state = load_state()
@@ -489,6 +566,9 @@ def main() -> None:
 
     # 每个用户的下次轮询时间戳（monotonic），0 = 立即执行
     next_poll: dict[str, float] = {name: 0.0 for name in users}
+    # 时间线可见性监控：连续拉不到推文时告警一次，恢复后自动解除
+    empty_streak: dict[str, int] = {name: 0 for name in users}
+    alerted: dict[str, bool] = {name: False for name in users}
 
     log.info("开始监听...")
 
@@ -501,7 +581,7 @@ def main() -> None:
         if not due:
             # 没有用户到期，睡到最近一个到期时间
             next_wake = min(next_poll.values()) if next_poll else now + 60
-            time.sleep(max(0.5, next_wake - time.monotonic()))
+            _sleep(max(0.5, next_wake - time.monotonic()))
             continue
 
         cycle += 1
@@ -515,10 +595,48 @@ def main() -> None:
             interval = user_intervals[name]
             try:
                 tweets = x.get_tweets(info["id"], count=10)
+            except XRateLimitError as e:
+                log.warning("⏸️  @%s 被限速，跳过本轮，%ds 后重试", name, e.wait_seconds)
+                next_poll[name] = time.monotonic() + e.wait_seconds
+                continue
+            except XAuthError as e:
+                # 认证失效：全局暂停，退避后整体重试，不要逐用户硬刷
+                log.error("❌ X 认证失效，全部账号退避 %d 秒", e.wait_seconds)
+                paused_until = time.monotonic() + e.wait_seconds
+                for n in users:
+                    next_poll[n] = paused_until
+                break
             except Exception as e:
                 log.error("❌ @%s 拉取失败: %s", name, e)
                 next_poll[name] = time.monotonic() + interval
                 continue
+
+            # 时间线可见性监控：连续 0 条 → Discord 告警一次；恢复后解除
+            if not tweets:
+                empty_streak[name] += 1
+                log.warning(
+                    "🚨 @%s 时间线返回 0 条（entries=%d），连续 %d 次",
+                    name, x.last_stats.get("entries", 0), empty_streak[name],
+                )
+                if empty_streak[name] >= 3 and not alerted[name]:
+                    notifier.send_alert(
+                        f"@{name} 连续 {empty_streak[name]} 次拉不到任何推文"
+                        f"（entries={x.last_stats.get('entries', 0)}）。"
+                        "该账号可能对当前认证方式不可见，或时间线解析已失效。"
+                    )
+                    alerted[name] = True
+            else:
+                if alerted[name]:
+                    log.info("✅ @%s 时间线恢复正常", name)
+                    alerted[name] = False
+                empty_streak[name] = 0
+                newest = max(
+                    (parse_tweet_time(t.get("created_at", "")) for t in tweets
+                     if parse_tweet_time(t.get("created_at", ""))),
+                    default=None,
+                )
+                if newest and (datetime.now(timezone.utc) - newest).days >= 3:
+                    log.warning("⚠️ @%s 时间线陈旧：最新推文 %s", name, newest.isoformat())
 
             last_pushed = state[name].get("last_tweet_id")
 

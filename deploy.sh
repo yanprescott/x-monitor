@@ -11,6 +11,12 @@ SSH_HOST="ubuntu@43.131.233.10"
 APP_DIR="/home/ubuntu/x-monitor"
 LOCAL_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# 国内直连境外 VPS 常被阻断，改走本地 SOCKS5 代理（Clash/Surge 等）。
+# 若你的网络无需代理，将 PROXY 置空即可。
+PROXY="127.0.0.1:7897"
+SSH_PROXY_OPTS=()
+[[ -n "$PROXY" ]] && SSH_PROXY_OPTS=(-o "ProxyCommand=nc -X 5 -x $PROXY -w 30 %h %p" -o "ServerAliveInterval=15" -o "ServerAliveCountMax=4")
+
 echo "══════════════════════════════════════"
 echo "  X → Discord Monitor  一键部署"
 echo "  服务器: $SSH_HOST"
@@ -19,14 +25,15 @@ echo "════════════════════════�
 # ── 1. 上传文件 ──
 echo ""
 echo "[1/4] 上传文件到服务器..."
-ssh -i "$SSH_KEY" "$SSH_HOST" "mkdir -p $APP_DIR"
+ssh -i "$SSH_KEY" "${SSH_PROXY_OPTS[@]}" "$SSH_HOST" "mkdir -p $APP_DIR"
 
-scp -i "$SSH_KEY" \
+scp -i "$SSH_KEY" "${SSH_PROXY_OPTS[@]}" \
     "$LOCAL_DIR/x_monitor.py" \
     "$LOCAL_DIR/config.json" \
     "$LOCAL_DIR/.env" \
     "$LOCAL_DIR/requirements.txt" \
     "$LOCAL_DIR/x-monitor.service" \
+    "$LOCAL_DIR/logrotate.conf" \
     "$SSH_HOST:$APP_DIR/"
 
 echo "  ✅ 文件已上传"
@@ -34,7 +41,7 @@ echo "  ✅ 文件已上传"
 # ── 2. 安装依赖 ──
 echo ""
 echo "[2/4] 安装 Python 依赖..."
-ssh -i "$SSH_KEY" "$SSH_HOST" bash -s << 'REMOTE'
+ssh -i "$SSH_KEY" "${SSH_PROXY_OPTS[@]}" "$SSH_HOST" bash -s << 'REMOTE'
 set -euo pipefail
 APP_DIR="/home/ubuntu/x-monitor"
 
@@ -56,11 +63,12 @@ REMOTE
 # ── 3. 安装 systemd 服务 ──
 echo ""
 echo "[3/4] 配置 systemd 服务..."
-ssh -i "$SSH_KEY" "$SSH_HOST" bash -s << 'REMOTE'
+ssh -i "$SSH_KEY" "${SSH_PROXY_OPTS[@]}" "$SSH_HOST" bash -s << 'REMOTE'
 set -euo pipefail
 APP_DIR="/home/ubuntu/x-monitor"
 
 sudo cp "$APP_DIR/x-monitor.service" /etc/systemd/system/
+sudo install -m 644 "$APP_DIR/logrotate.conf" /etc/logrotate.d/x-monitor
 sudo systemctl daemon-reload
 sudo systemctl enable x-monitor
 echo "  ✅ systemd 已配置"
@@ -69,7 +77,7 @@ REMOTE
 # ── 4. 启动服务 ──
 echo ""
 echo "[4/4] 启动服务..."
-ssh -i "$SSH_KEY" "$SSH_HOST" bash -s << 'REMOTE'
+ssh -i "$SSH_KEY" "${SSH_PROXY_OPTS[@]}" "$SSH_HOST" bash -s << 'REMOTE'
 set -euo pipefail
 sudo systemctl restart x-monitor
 sleep 2

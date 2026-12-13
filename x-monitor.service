@@ -11,8 +11,11 @@ EnvironmentFile=/home/ubuntu/x-monitor/.env
 ExecStart=/home/ubuntu/x-monitor/venv/bin/python x_monitor.py
 Restart=always
 RestartSec=10
-StandardOutput=append:/home/ubuntu/x-monitor/monitor.log
-StandardError=append:/home/ubuntu/x-monitor/monitor.log
+# 日志只由脚本内的 FileHandler 写 monitor.log，stdout 交给 journald，
+# 否则同一行会被写两遍（历史上曾把 monitor.log 撑到 1.5GB）
+StandardOutput=journal
+StandardError=journal
+TimeoutStopSec=15
 
 # 安全加固（可选）
 NoNewPrivileges=yes

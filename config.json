@@ -1,16 +1,18 @@
 {
   "usernames": [
     "cz_binance",
-    "elonmusk",
-    "ShamsCharania",
-    "saylor",
     "dingalingts",
-    "yol03857467"
+    "yol03857467",
+    "Ft1hoj"
   ],
   "poll_intervals": {
-    "shamscharania": 60,
-    "saylor": 60,
-    "_default": 120
+    "_default": 300,
+    "cz_binance": 60
   },
-  "_comment": "敏感信息（discord_webhook, x_auth_cookie 等）存放在 .env 文件中，详见 .env.example"
+  "_comment": "敏感信息（discord_webhook, x_auth_cookie 等）存放在 .env 文件中，详见 .env.example",
+  "_disabled_usernames": [
+    "ShamsCharania",
+    "predictdotfun"
+  ]
 }
+
